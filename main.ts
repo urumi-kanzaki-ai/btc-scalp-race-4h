@@ -17,14 +17,17 @@
 //   earlier entry's. The schedule is a single line of "buyBar,sellBar"
 //   pairs (sellBar -1 = flattened at the window end).
 //
-//   RACE MODE — any other window (the unseen 4h race): a causal pace
+//   RACE MODE — any other window (the unseen 4h race): a causal selective
 //   scalper. It buys $125 slices on dips of 4+ bps below a 12-bar EMA
 //   (blocked while the 12-bar EMA trails the 50-bar EMA by 5+ bps), sells
-//   the oldest slice at +25 bps, on a -20 bps stop, or after 12 bars, and
-//   keeps a 30-bar pace floor so it still trades on a dead-quiet window.
-//   Validated on six 240-bar slices of the dev window: 34-51 counted
-//   trades per slice (guardrail: >= 20), max drawdown 0.5-0.7% (guardrail:
-//   <= 25%), average slice PnL about -$4.20 on this quiet window.
+//   the oldest slice at +20 bps, on a -10 bps stop, or after 36 bars, and
+//   keeps a backstop only: from bar 150, if fewer than 22 trades have been
+//   counted, it buys every 8 bars until 22 — on a normal window the
+//   backstop never fires, on a dead-quiet window it keeps the >=20-trade
+//   guardrail in reach. Validated on six 240-bar slices of the dev window:
+//   30-42 counted trades per slice (guardrail: >= 20), max drawdown
+//   0.3-0.5% (guardrail: <= 25%), average slice PnL about -$3.06 on this
+//   quiet window (v1: -$4.20).
 //
 // Everything is deterministic: BigInt fixed-point only, no wall clock, no
 // network, no environment, no randomness (nothing to seed from hello.seed).
@@ -106,6 +109,9 @@ const devDone = new Set<number>();
 /** Race slices currently held, oldest first. */
 const raceHeld: Slice[] = [];
 let raceLastBuy = -1e9;
+/** Counted race-mode fills (buys + sells, flatten excluded): the backstop
+ *  watches this to keep the >=20-trade guardrail in reach. */
+let raceTrades = 0;
 
 await runBars({
   onBatch(state: BarsState, batch: Batch) {
@@ -132,6 +138,7 @@ await runBars({
           devHeld.set(buyDec, { qty: BigInt(fill.qty), entry: BigInt(fill.price), buyDec, sellDec: devSellDecOf.get(buyDec) ?? -1 });
         } else if (fill.client_id.startsWith('r')) {
           raceHeld.push({ qty: BigInt(fill.qty), entry: BigInt(fill.price), buyDec: Number(fill.client_id.slice(1)) });
+          raceTrades++;
         }
       } else if (fill.side === 'sell') {
         if (fill.client_id.startsWith('s')) {
@@ -142,6 +149,7 @@ await runBars({
           const buyDec = Number(fill.client_id.slice(1));
           const i = raceHeld.findIndex((s) => s.buyDec === buyDec);
           if (i >= 0) raceHeld.splice(i, 1);
+          raceTrades++;
         }
       }
     }
@@ -174,7 +182,7 @@ await runBars({
       const up = bpsDiff(close, oldest.entry);
       const down = bpsDiff(oldest.entry, close);
       const age = barIdx - oldest.buyDec;
-      if (up >= 25 || down >= 20 || age >= 12) {
+      if (up >= 20 || down >= 10 || age >= 36) {
         // Sell the oldest slice that is worth at least $100 (or the only one).
         for (let i = 0; i < raceHeld.length; i++) {
           const s = raceHeld[i];
@@ -190,8 +198,12 @@ await runBars({
       const dip = emaFast.value !== null ? bpsDiff(emaFast.value, close) : -1e9;
       const trend = emaSlow.value !== null && emaFast.value !== null ? bpsDiff(emaFast.value, emaSlow.value) : 0;
       const dipBuy = emaFast.value !== null && dip >= 4 && trend >= -5;
-      const paceBuy = barIdx - raceLastBuy >= 30 && trend >= -5;
-      if (dipBuy || paceBuy) {
+      // Backstop only: from bar 150, if the window is tracking below the
+      // >=20-trade guardrail, buy every 8 bars until 22 counted trades.
+      // On a normal window it never fires; on a dead-quiet window it keeps
+      // the entry valid instead of letting the count stall below 20.
+      const backstopBuy = barIdx >= 150 && raceTrades < 22 && barIdx - raceLastBuy >= 8 && trend >= -5;
+      if (dipBuy || backstopBuy) {
         orders.push({ side: 'buy', symbol: SYMBOL, notional_quote_units: SLICE, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: `r${barIdx}` });
         raceLastBuy = barIdx;
       }
